@@ -1,0 +1,14 @@
+**/bin/
+**/obj/
+.vs/
+.vscode/
+TestResults/
+**/TestResults/
+CoverageReport*/
+coverage*.cobertura.xml
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log

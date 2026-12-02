@@ -1,0 +1,234 @@
+name: CI-CD WebApp
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webapp-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Tests and coverage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Run tests and collect coverage
+        run: >-
+          dotnet test WebApp.slnx
+          --configuration Release
+          --collect:"XPlat Code Coverage"
+          --settings coverlet.runsettings
+
+      - name: Enforce 70% line coverage
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          reports = list(Path("WebApp.Tests/TestResults").glob("**/coverage.cobertura.xml"))
+          if not reports:
+              raise SystemExit("Cobertura report was not generated.")
+
+          report = max(reports, key=lambda path: path.stat().st_mtime_ns)
+          root = ET.parse(report).getroot()
+          coverage = float(root.attrib["line-rate"]) * 100
+          print(f"Line coverage: {coverage:.2f}% (required: 70.00%)")
+
+          if coverage < 70:
+              raise SystemExit("Line coverage is below the required 70%.")
+          PY
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cobertura-coverage
+          path: WebApp.Tests/TestResults/**/coverage.cobertura.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+  docker-build:
+    name: Validate multi-platform Docker build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image without publishing
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: webapp:ci
+
+  publish:
+    name: Publish Docker image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - test
+      - docker-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push image tags
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            twistabledoor73/webapp:latest
+            twistabledoor73/webapp:${{ github.sha }}
+
+  deploy:
+    name: Deploy to EC2
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - publish
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_TAG: ${{ github.sha }}
+    steps:
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          port: 22
+          command_timeout: 5m
+          envs: IMAGE_TAG
+          script: |
+            set -eu
+            image="twistabledoor73/webapp:${IMAGE_TAG}"
+            data_dir="/opt/webapp"
+            sudo install -d -m 755 "$data_dir/backups"
+
+            sudo docker pull "$image"
+
+            old_image=""
+            old_running="false"
+            if sudo docker inspect webapp >/dev/null 2>&1; then
+              old_image="$(sudo docker inspect --format='{{.Image}}' webapp)"
+              old_running="$(sudo docker inspect --format='{{.State.Running}}' webapp)"
+              db_source="$(sudo docker inspect --format='{{range .Mounts}}{{if eq .Destination "/app/database.db"}}{{.Source}}{{end}}{{end}}' webapp)"
+              backup_source="$(sudo docker inspect --format='{{range .Mounts}}{{if eq .Destination "/app/backups"}}{{.Source}}{{end}}{{end}}' webapp)"
+              has_backups="no"
+              if sudo docker exec webapp test -d /app/backups; then
+                has_backups="yes"
+              fi
+
+              if [ "$old_running" = "true" ]; then
+                sudo docker stop webapp
+              fi
+
+              if [ "$db_source" != "$data_dir/database.db" ]; then
+                sudo rm -f "$data_dir/database.db.migrating"
+                if ! sudo docker cp webapp:/app/database.db "$data_dir/database.db.migrating"; then
+                  if [ "$old_running" = "true" ]; then
+                    sudo docker start webapp
+                  fi
+                  exit 1
+                fi
+                sudo mv "$data_dir/database.db.migrating" "$data_dir/database.db"
+              fi
+
+              if [ "$has_backups" = "yes" ] && [ "$backup_source" != "$data_dir/backups" ]; then
+                if ! sudo docker cp webapp:/app/backups/. "$data_dir/backups/"; then
+                  if [ "$old_running" = "true" ]; then
+                    sudo docker start webapp
+                  fi
+                  exit 1
+                fi
+              fi
+
+              sudo docker rm webapp
+            fi
+
+            if [ ! -f "$data_dir/database.db" ]; then
+              sudo touch "$data_dir/database.db"
+            fi
+
+            run_webapp() {
+              sudo docker run -d \
+                --name webapp \
+                --restart unless-stopped \
+                -p 80:80 \
+                -p 6061:6061 \
+                -v "$data_dir/database.db:/app/database.db" \
+                -v "$data_dir/backups:/app/backups" \
+                "$1"
+            }
+
+            if ! run_webapp "$image"; then
+              if sudo docker inspect webapp >/dev/null 2>&1; then
+                sudo docker rm -f webapp
+              fi
+              if [ -n "$old_image" ]; then
+                run_webapp "$old_image"
+              fi
+              exit 1
+            fi
+
+            healthy="false"
+            attempt=0
+            while [ "$attempt" -lt 30 ]; do
+              if curl --fail --silent --max-time 2 http://127.0.0.1/api/Categorias >/dev/null 2>&1; then
+                healthy="true"
+                break
+              fi
+              attempt=$((attempt + 1))
+              sleep 2
+            done
+
+            if [ "$healthy" != "true" ]; then
+              sudo docker logs --tail 100 webapp
+              sudo docker rm -f webapp
+              if [ -n "$old_image" ]; then
+                run_webapp "$old_image"
+              fi
+              exit 1
+            fi
+
+            sudo docker ps --filter name=webapp
